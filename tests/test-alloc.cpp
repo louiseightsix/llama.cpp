@@ -1279,6 +1279,177 @@ static void test_sched_grow_graph_size() {
     GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), assigned) == backends[0]);
 }
 
+struct output_flag_graph {
+    test_context_with_graph tc;
+    ggml_tensor *           x1;
+    ggml_tensor *           x2;
+};
+
+static output_flag_graph make_output_flag_graph(bool via_view, bool mark_output) {
+    test_context_with_graph tc = make_context();
+    ggml_tensor * x0 = make_input_with_size(tc.ctx, 16);
+    ggml_tensor * x1 = ggml_scale(tc.ctx, x0, 2.0f);
+    ggml_tensor * t1 = via_view ? ggml_view_1d(tc.ctx, x1, 2, 0) : x1;
+    ggml_tensor * x2 = ggml_scale(tc.ctx, t1, 2.0f);
+    ggml_tensor * x3 = ggml_scale(tc.ctx, x2, 2.0f);
+    if (mark_output) {
+        ggml_set_output(t1);
+    }
+    ggml_set_output(x3);
+    assign_names(tc.ctx);
+    ggml_build_forward_expand(tc.graph, x3);
+    return { std::move(tc), x1, x2 };
+}
+
+static void test_realloc_on_new_output(bool via_view) {
+    dummy_backend    backend = dummy_backend_init(SIZE_MAX);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+
+    // initial allocation reuses x1 in place for x2
+    output_flag_graph g1 = make_output_flag_graph(via_view, /*mark_output*/ false);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g1.tc.graph));
+    check_all_allocated(g1.tc.graph);
+    check_no_overlap(g1.tc.graph);
+    GGML_ASSERT(memory_overlap(g1.x1, g1.x2));
+
+    // marking x1 (or its view) as output must reallocate so x2 does not overwrite it
+    output_flag_graph g2 = make_output_flag_graph(via_view, /*mark_output*/ true);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g2.tc.graph));
+    check_all_allocated(g2.tc.graph);
+    check_no_overlap(g2.tc.graph);
+    GGML_ASSERT(!memory_overlap(g2.x1, g2.x2));
+}
+
+static void test_realloc_on_new_output_multi_buffer() {
+    dummy_backend              b0       = dummy_backend_init(SIZE_MAX);
+    dummy_backend              b1       = dummy_backend_init(SIZE_MAX);
+    ggml_backend_buffer_type_t bufts[2] = { &b0.buffer_type, &b1.buffer_type };
+    int                        ids[4]   = { 0 };
+    ggml_gallocr_ptr           galloc(ggml_gallocr_new_n(bufts, 2));
+
+    // reserve without x1 marked as output -> x2 reuses x1's memory
+    output_flag_graph g1 = make_output_flag_graph(/*via_view*/ false, /*mark_output*/ false);
+    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), g1.tc.graph, ids, ids));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g1.tc.graph));
+    check_all_allocated(g1.tc.graph);
+    check_no_overlap(g1.tc.graph);
+    GGML_ASSERT(memory_overlap(g1.x1, g1.x2));
+
+    // same flags -> alloc_graph succeeds without re-reserving, keeps same layout
+    output_flag_graph g1_same = make_output_flag_graph(/*via_view*/ false, /*mark_output*/ false);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g1_same.tc.graph));
+    check_all_allocated(g1_same.tc.graph);
+    check_no_overlap(g1_same.tc.graph);
+    GGML_ASSERT(memory_overlap(g1_same.x1, g1_same.x2));
+
+    // newly marked as output -> alloc_graph returns false; re-reserving separates x1 and x2
+    output_flag_graph g2 = make_output_flag_graph(/*via_view*/ false, /*mark_output*/ true);
+    GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), g2.tc.graph));
+    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), g2.tc.graph, ids, ids));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g2.tc.graph));
+    check_all_allocated(g2.tc.graph);
+    check_no_overlap(g2.tc.graph);
+    GGML_ASSERT(!memory_overlap(g2.x1, g2.x2));
+
+    // clearing output flag -> alloc_graph succeeds without re-reserving, keeps g2's non-overlapping layout
+    output_flag_graph g3 = make_output_flag_graph(/*via_view*/ false, /*mark_output*/ false);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g3.tc.graph));
+    check_all_allocated(g3.tc.graph);
+    check_no_overlap(g3.tc.graph);
+    GGML_ASSERT(!memory_overlap(g3.x1, g3.x2));
+}
+
+struct input_flag_graph {
+    test_context_with_graph tc;
+    ggml_tensor *           x0;
+    ggml_tensor *           p;
+};
+
+static input_flag_graph make_input_flag_graph(bool mark_input) {
+    test_context_with_graph tc = make_context();
+    ggml_tensor * x0 = make_input_with_size(tc.ctx, 16);
+    ggml_tensor * x1 = ggml_pad(tc.ctx, x0, 1, 0, 0, 0);
+    ggml_tensor * p  = ggml_new_tensor_1d(tc.ctx, GGML_TYPE_F32, 4);
+    ggml_set_param(p);
+    if (mark_input) {
+        ggml_set_input(p);
+    }
+    ggml_tensor * x2 = ggml_add(tc.ctx, ggml_view_1d(tc.ctx, x1, 4, 0), p);
+    ggml_set_output(x2);
+    assign_names(tc.ctx);
+    ggml_build_forward_expand(tc.graph, x2);
+    return { std::move(tc), x0, p };
+}
+
+static void test_realloc_on_new_input() {
+    dummy_backend    backend = dummy_backend_init(SIZE_MAX);
+    ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+
+    // without INPUT flag, param p reuses x0's freed buffer
+    input_flag_graph g1 = make_input_flag_graph(/*mark_input*/ false);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g1.tc.graph));
+    check_all_allocated(g1.tc.graph);
+    check_no_overlap(g1.tc.graph);
+    GGML_ASSERT(memory_overlap(g1.p, g1.x0));
+
+    // marking p as INPUT must reallocate so it does not alias x0
+    input_flag_graph g2 = make_input_flag_graph(/*mark_input*/ true);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g2.tc.graph));
+    check_all_allocated(g2.tc.graph);
+    check_no_overlap(g2.tc.graph);
+    GGML_ASSERT(!memory_overlap(g2.p, g2.x0));
+}
+
+struct select_flag_graph {
+    test_context_with_graph tc;
+    ggml_tensor *           leaf_in;
+    ggml_tensor *           out;
+};
+
+static select_flag_graph make_select_flag_graph(int idx, bool mark_leaf_output) {
+    test_context_with_graph tc = make_context();
+    ggml_tensor * x0      = make_input_with_size(tc.ctx, 16);
+    ggml_tensor * branch0 = ggml_scale(tc.ctx, x0, 2.0f);
+    ggml_tensor * branch1 = make_input_with_size(tc.ctx, 16);
+    if (mark_leaf_output) {
+        ggml_set_output(branch1);
+    }
+    ggml_tensor * inps[2] = { branch0, branch1 };
+    ggml_tensor * cur     = ggml_build_forward_select(tc.graph, inps, 2, idx);
+    ggml_tensor * out     = ggml_scale(tc.ctx, cur, 2.0f);
+    ggml_set_output(out);
+    assign_names(tc.ctx);
+    ggml_build_forward_expand(tc.graph, out);
+    return { std::move(tc), branch1, out };
+}
+
+static void test_select_branch_no_realloc() {
+    dummy_backend              b0       = dummy_backend_init(SIZE_MAX);
+    dummy_backend              b1       = dummy_backend_init(SIZE_MAX);
+    ggml_backend_buffer_type_t bufts[2] = { &b0.buffer_type, &b1.buffer_type };
+    int                        ids[8]   = { 0 };
+    ggml_gallocr_ptr           galloc(ggml_gallocr_new_n(bufts, 2));
+
+    // reserve on computed branch (idx = 0)
+    select_flag_graph g0 = make_select_flag_graph(/*idx*/ 0, /*mark_leaf_output*/ false);
+    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), g0.tc.graph, ids, ids));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g0.tc.graph));
+    check_all_allocated(g0.tc.graph);
+
+    // switching to the pre-reserved INPUT leaf branch (idx = 1) must not reallocate
+    select_flag_graph g1 = make_select_flag_graph(/*idx*/ 1, /*mark_leaf_output*/ false);
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g1.tc.graph));
+    check_all_allocated(g1.tc.graph);
+
+    // marking the leaf as OUTPUT must trigger reallocation
+    select_flag_graph g2 = make_select_flag_graph(/*idx*/ 1, /*mark_leaf_output*/ true);
+    GGML_ASSERT(!ggml_gallocr_alloc_graph(galloc.get(), g2.tc.graph));
+    GGML_ASSERT(ggml_gallocr_reserve_n(galloc.get(), g2.tc.graph, ids, ids));
+    GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), g2.tc.graph));
+    check_all_allocated(g2.tc.graph);
+    GGML_ASSERT(!memory_overlap(g2.leaf_in, g2.out));
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1474,5 +1645,10 @@ int main() {
     run("test_buft_get_alloc_size_n_custom_override_ctx_size", test_buft_get_alloc_size_n_custom_override_ctx_size);
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
     run("test_view_init_after_max_size_split", test_view_init_after_max_size_split);
+    run("test_realloc_on_new_output(direct)", []() { test_realloc_on_new_output(false); });
+    run("test_realloc_on_new_output(view)",   []() { test_realloc_on_new_output(true); });
+    run("test_realloc_on_new_output_multi_buffer", test_realloc_on_new_output_multi_buffer);
+    run("test_realloc_on_new_input", test_realloc_on_new_input);
+    run("test_select_branch_no_realloc", test_select_branch_no_realloc);
     return 0;
 }

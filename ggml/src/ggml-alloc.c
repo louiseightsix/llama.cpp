@@ -471,6 +471,9 @@ static bool ggml_vbuffer_has_reset(struct vbuffer * buf) {
 
 // graph allocator
 
+// tensor flags that affect allocation lifetimes and can trigger reallocation
+#define GGML_TENSOR_ALLOC_FLAGS_MASK (GGML_TENSOR_FLAG_INPUT | GGML_TENSOR_FLAG_OUTPUT)
+
 struct hash_node {
     int n_children;
     int n_views;
@@ -487,11 +490,13 @@ struct tensor_alloc {
 
 struct leaf_alloc {
     struct tensor_alloc leaf;
+    int32_t flags;
 };
 
 struct node_alloc {
     struct tensor_alloc dst;
     struct tensor_alloc src[GGML_MAX_SRC];
+    int32_t flags;
 };
 
 // the compute buffers of an allocator and of its children, see ggml_gallocr_new_child
@@ -928,11 +933,13 @@ static bool ggml_gallocr_reserve_n_impl(
             node_alloc->dst.buffer_id = -1;
             node_alloc->dst.addr = GGML_BUFFER_ADDRESS_INVALID;
             node_alloc->dst.size_max = 0;
+            node_alloc->flags = 0;
         } else {
             struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
             node_alloc->dst.buffer_id = hn->buffer_id;
             node_alloc->dst.addr = hn->addr;
             node_alloc->dst.size_max  = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
+            node_alloc->flags = node->flags & GGML_TENSOR_ALLOC_FLAGS_MASK;
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
@@ -961,10 +968,12 @@ static bool ggml_gallocr_reserve_n_impl(
             galloc->leaf_allocs[i].leaf.buffer_id = -1;
             galloc->leaf_allocs[i].leaf.addr = GGML_BUFFER_ADDRESS_INVALID;
             galloc->leaf_allocs[i].leaf.size_max = 0;
+            galloc->leaf_allocs[i].flags = 0;
         } else {
             galloc->leaf_allocs[i].leaf.buffer_id = hn->buffer_id;
             galloc->leaf_allocs[i].leaf.addr = hn->addr;
             galloc->leaf_allocs[i].leaf.size_max = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], leaf);
+            galloc->leaf_allocs[i].flags = leaf->flags & GGML_TENSOR_ALLOC_FLAGS_MASK;
         }
     }
 
@@ -1087,6 +1096,13 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
     return talloc->size_max >= node_size;
 }
 
+static bool ggml_gallocr_tensor_gained_flags(const struct ggml_tensor * tensor, int32_t reserved_flags) {
+    if (tensor->data || tensor->view_src) {
+        return false;
+    }
+    return ((tensor->flags & ~reserved_flags) & GGML_TENSOR_ALLOC_FLAGS_MASK) != 0;
+}
+
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     // an allocator that shares the buffers frees a buffer before it grows it, and leaves it freed if the growth fails
     for (int i = 0; i < galloc->n_buffers; i++) {
@@ -1109,17 +1125,32 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         return true;
     }
 
+    for (int i = 0; i < graph->n_leafs; i++) {
+        struct ggml_tensor * leaf = graph->leafs[i];
+        struct leaf_alloc * leaf_alloc = &galloc->leaf_allocs[i];
+
+        if (!ggml_gallocr_node_needs_realloc(galloc, leaf, &leaf_alloc->leaf) ||
+            ggml_gallocr_tensor_gained_flags(leaf, leaf_alloc->flags)) {
+#ifndef NDEBUG
+            GGML_LOG_DEBUG("%s: leaf %s is not valid\n", __func__, leaf->name);
+#endif
+            return true;
+        }
+    }
+
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
 
-        if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {
+        if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst) ||
+            ggml_gallocr_tensor_gained_flags(node, node_alloc->flags)) {
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
             return true;
         }
 
+        // flags are checked on leafs and nodes, not src, because ggml_build_forward_select can switch src between pre-reserved branches
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];
             if (src == NULL) {
