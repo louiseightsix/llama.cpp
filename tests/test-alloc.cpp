@@ -1249,6 +1249,141 @@ static void test_sched_grow_graph_size() {
     GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(), assigned) == backends[0]);
 }
 
+// Re-using a gallocr on a structurally identical graph where an intermediate
+// tensor is newly marked GGML_TENSOR_FLAG_OUTPUT (directly or via a view)
+// must reallocate so subsequent ops do not overwrite the output tensor.
+static void test_realloc_on_new_output() {
+    // 1. Direct intermediate tensor newly marked as output
+    {
+        dummy_backend    backend = dummy_backend_init(SIZE_MAX);
+        ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 16);
+            ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+            ggml_tensor * x2 = ggml_scale(ctx, x1, 2.0f);
+            ggml_tensor * x3 = ggml_scale(ctx, x2, 2.0f);
+            ggml_set_output(x3);
+            ggml_build_forward_expand(graph, x3);
+
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            check_all_allocated(graph);
+            GGML_ASSERT(x1->data == x2->data);
+        }
+
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 16);
+            ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+            ggml_tensor * x2 = ggml_scale(ctx, x1, 2.0f);
+            ggml_tensor * x3 = ggml_scale(ctx, x2, 2.0f);
+            ggml_set_output(x1);
+            ggml_set_output(x3);
+            ggml_build_forward_expand(graph, x3);
+
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            check_all_allocated(graph);
+            GGML_ASSERT(x1->data != x2->data);
+            GGML_ASSERT(x1->data != x3->data);
+        }
+    }
+
+    // 2. View of an intermediate tensor newly marked as output
+    {
+        dummy_backend    backend = dummy_backend_init(SIZE_MAX);
+        ggml_gallocr_ptr galloc(ggml_gallocr_new(&backend.buffer_type));
+
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 16);
+            ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+            ggml_tensor * v1 = ggml_view_1d(ctx, x1, 2, 0);
+            ggml_tensor * x2 = ggml_scale(ctx, v1, 2.0f);
+            ggml_tensor * x3 = ggml_scale(ctx, x2, 2.0f);
+            ggml_set_output(x3);
+            ggml_build_forward_expand(graph, x3);
+
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            check_all_allocated(graph);
+            GGML_ASSERT(x1->data == x2->data);
+        }
+
+        {
+            auto [ctx, graph, ctx_ptr] = make_context();
+            ggml_tensor * x0 = make_input_with_size(ctx, 16);
+            ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+            ggml_tensor * v1 = ggml_view_1d(ctx, x1, 2, 0);
+            ggml_tensor * x2 = ggml_scale(ctx, v1, 2.0f);
+            ggml_tensor * x3 = ggml_scale(ctx, x2, 2.0f);
+            ggml_set_output(v1);
+            ggml_set_output(x3);
+            ggml_build_forward_expand(graph, x3);
+
+            GGML_ASSERT(ggml_gallocr_alloc_graph(galloc.get(), graph));
+            check_all_allocated(graph);
+            GGML_ASSERT(v1->data != x2->data);
+            GGML_ASSERT(v1->data != x3->data);
+        }
+    }
+}
+
+// Multi-buffer scheduler path: ggml_gallocr_alloc_graph must return false so
+// ggml_backend_sched re-reserves when a tensor is newly marked as an output.
+static void test_sched_realloc_on_new_output() {
+    dummy_backend backend_0 = dummy_backend_init(SIZE_MAX);
+    dummy_backend backend_1 = dummy_backend_init(SIZE_MAX);
+    ggml_backend_t             backends[2] = { &backend_0.context->backend, &backend_1.context->backend };
+    ggml_backend_buffer_type_t bufts[2]    = { &backend_0.buffer_type,      &backend_1.buffer_type      };
+
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends, bufts, 2, 16, false, false));
+
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x0 = make_input_with_size(ctx, 16);
+        ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+        ggml_tensor * x2 = ggml_scale(ctx, x1, 2.0f);
+        ggml_tensor * x3 = ggml_scale(ctx, x2, 2.0f);
+        ggml_set_output(x3);
+        ggml_build_forward_expand(graph, x3);
+
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+        GGML_ASSERT(x1->data == x2->data);
+    }
+
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x0 = make_input_with_size(ctx, 16);
+        ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+        ggml_tensor * x2 = ggml_scale(ctx, x1, 2.0f);
+        ggml_tensor * x3 = ggml_scale(ctx, x2, 2.0f);
+        ggml_set_output(x1);
+        ggml_set_output(x3);
+        ggml_build_forward_expand(graph, x3);
+
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+        GGML_ASSERT(x1->data != x2->data);
+        GGML_ASSERT(x1->data != x3->data);
+    }
+
+    // Removing the output flag afterwards must continue to allocate cleanly
+    {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * x0 = make_input_with_size(ctx, 16);
+        ggml_tensor * x1 = ggml_scale(ctx, x0, 2.0f);
+        ggml_tensor * x2 = ggml_scale(ctx, x1, 2.0f);
+        ggml_tensor * x3 = ggml_scale(ctx, x2, 2.0f);
+        ggml_set_output(x3);
+        ggml_build_forward_expand(graph, x3);
+
+        ggml_backend_sched_reset(sched.get());
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), graph));
+        check_all_allocated(graph);
+    }
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1292,5 +1427,7 @@ int main() {
     run("test_buft_get_alloc_size_n_custom_override_ctx_size", test_buft_get_alloc_size_n_custom_override_ctx_size);
     run("test_buft_get_alloc_size_n_does_not_allocate", test_buft_get_alloc_size_n_does_not_allocate);
     run("test_view_init_after_max_size_split", test_view_init_after_max_size_split);
+    run("test_realloc_on_new_output", test_realloc_on_new_output);
+    run("test_sched_realloc_on_new_output", test_sched_realloc_on_new_output);
     return 0;
 }
