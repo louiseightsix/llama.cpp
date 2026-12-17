@@ -25,6 +25,8 @@ enum server_task_type {
     SERVER_TASK_TYPE_CONTROL,
     SERVER_TASK_TYPE_NEXT_RESPONSE,
     SERVER_TASK_TYPE_METRICS,
+    SERVER_TASK_TYPE_EXPERT_STATS,
+    SERVER_TASK_TYPE_EXPERT_STATS_CONTROL,
     SERVER_TASK_TYPE_SLOT_GET,
     SERVER_TASK_TYPE_SLOT_SAVE,
     SERVER_TASK_TYPE_SLOT_RESTORE,
@@ -209,6 +211,10 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_METRICS
     bool metrics_reset_bucket = false;
+
+    // used by SERVER_TASK_TYPE_EXPERT_STATS_CONTROL ("start" | "pause" | "reset" | "configure")
+    std::string expert_stats_action;
+    int32_t     expert_stats_norms = -1; // -1 = unchanged, 0 = disable, 1 = enable
 
     // used by SERVER_TASK_TYPE_DECISION
     // where to read the model output of each option, exactly one of the two lists is used
@@ -697,6 +703,12 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
+};
+
+// used by /experts and /experts/control APIs
+struct server_task_result_expert_stats : server_task_result {
+    json data;
+    virtual json to_json() override { return data; }
 };
 
 // used exclusively by router mode

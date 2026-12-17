@@ -2825,12 +2825,28 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_post_exp_norm", il);
     }
 
+    if (cparams.obs_ask != nullptr && n_tokens > 0 && !weight_before_ffn &&
+            cparams.obs_ask("ffn_moe_norm_sq", il, experts, cparams.obs_user_data)) {
+        // unweighted squared L2 norm [1, n_expert_used, n_tokens]; scaled by |w| on host so moe_reduce stays fused
+        ggml_tensor * exp_norm_sq = ggml_sum_rows(ctx0, ggml_sqr(ctx0, experts));
+        ggml_build_forward_expand(gf, exp_norm_sq);
+        cb(exp_norm_sq, "ffn_moe_norm_sq", il);
+    }
+
     if (!weight_before_ffn) {
         experts = ggml_mul(ctx0, experts, weights);
         cb(experts, "ffn_moe_weighted", il);
     }
 
     ggml_build_forward_expand(gf, experts);
+
+    if (cparams.obs_ask != nullptr && n_tokens > 0 && weight_before_ffn &&
+            cparams.obs_ask("ffn_moe_weighted_norm_sq", il, experts, cparams.obs_user_data)) {
+        // pre-weighted squared L2 norm [1, n_expert_used, n_tokens] for weight_before_ffn architectures
+        ggml_tensor * exp_norm_sq = ggml_sum_rows(ctx0, ggml_sqr(ctx0, experts));
+        ggml_build_forward_expand(gf, exp_norm_sq);
+        cb(exp_norm_sq, "ffn_moe_weighted_norm_sq", il);
+    }
 
     ggml_tensor * cur_experts[LLAMA_MAX_EXPERTS] = { nullptr };
 
