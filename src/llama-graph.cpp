@@ -1645,6 +1645,7 @@ void llm_graph_result::reset() {
     t_candidates.clear();
     t_sampling_all.clear();
     t_moe_ids.clear();
+    t_observed.clear();
 
     params = {};
 
@@ -1706,6 +1707,17 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
         if (tensor != nullptr) {
             ggml_set_output(tensor);
         }
+    }
+    for (auto & obs : t_observed) {
+        if (obs.tensor == nullptr || ggml_nelements(obs.tensor) == 0) {
+            continue;
+        }
+        // copy views and non-contiguous tensors so we preserve subgraph fusion and compact strided outputs
+        if (obs.tensor->view_src != nullptr || !ggml_is_contiguous(obs.tensor)) {
+            obs.tensor = ggml_cont(ctx_compute.get(), obs.tensor);
+        }
+        ggml_build_forward_expand(gf, obs.tensor);
+        ggml_set_output(obs.tensor);
     }
 }
 
@@ -1828,6 +1840,9 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
 void llm_graph_context::cb(ggml_tensor * cur, const char * name, int il) const {
     if (cb_func) {
         cb_func(ubatch, cur, name, il);
+    }
+    if (cparams.obs_ask != nullptr && cur != nullptr && cparams.obs_ask(name, il, cur, cparams.obs_user_data)) {
+        res->t_observed.push_back({ name, il, cur });
     }
 }
 
@@ -2588,9 +2603,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(weights_sum, "ffn_moe_weights_sum_clamped", il);
 
         weights = ggml_div(ctx0, weights, weights_sum); // [n_expert_used, n_tokens]
-        cb(weights, "ffn_moe_weights_norm", il);
-
         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
+        cb(weights, "ffn_moe_weights_norm", il);
     }
     if (w_scale != 0.0f && w_scale != 1.0f) {
         weights = ggml_scale(ctx0, weights, w_scale);
@@ -2599,6 +2613,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     //call early so that topk-moe can be used
     ggml_build_forward_expand(gf, weights);
+    cb(weights, "ffn_moe_weights_out", il);
 
     // benchmark only: the expert GEMMs use random ids, the router above is not changed
     if (cparams.moe_random_routing && n_expert == hparams.n_expert && n_expert_used <= hparams.n_expert_used_max() && n_tokens <= ubatch.n_tokens) {

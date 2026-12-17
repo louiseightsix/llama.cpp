@@ -73,6 +73,10 @@ struct llama_cparams {
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
 
+    bool (*obs_ask)(const char * name, int32_t il, const ggml_tensor * tensor, void * user_data) = nullptr;
+    void *   obs_user_data = nullptr;
+    uint64_t obs_gen       = 0;
+
     llama_context * ctx_other;
 
     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
