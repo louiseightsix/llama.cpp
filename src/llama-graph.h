@@ -1002,6 +1002,7 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            cparams.obs_gen                 == other.cparams.obs_gen                 &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
@@ -1086,6 +1087,14 @@ public:
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
+
+    // tensors selected by llama_set_tensor_observer() for batched post-sync readback
+    struct observed_tensor {
+        std::string   name;
+        int32_t       il;
+        ggml_tensor * tensor;
+    };
+    std::vector<observed_tensor> t_observed;
 
     std::vector<llm_graph_input_ptr> inputs;
     std::vector<llm_graph_fused_node> fused_nodes;

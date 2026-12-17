@@ -955,10 +955,16 @@ void llama_context::sched_sync_family() {
     llama_context * root = sched_child ? ctx_parent : this;
     if (root != this) {
         ggml_backend_sched_synchronize(root->sched.get());
+        if (root->obs_pending.active) {
+            root->flush_observed();
+        }
     }
     for (llama_context * child : root->ctx_children) {
         if (child != this) {
             ggml_backend_sched_synchronize(child->sched.get());
+            if (child->obs_pending.active) {
+                child->flush_observed();
+            }
         }
     }
 }
@@ -1161,6 +1167,10 @@ void llama_context::synchronize() {
 
     ggml_backend_sched_synchronize(sched.get());
 
+    if (obs_pending.active) {
+        flush_observed();
+    }
+
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
     // this should only happen when using batch size 1 to evaluate a batch
@@ -1255,6 +1265,10 @@ bool llama_context::memory_update(bool optimize) {
                     LLAMA_LOG_ERROR("%s: failed to prepare memory update\n", __func__);
                     return false;
                 }
+        }
+
+        if (obs_pending.active) {
+            synchronize();
         }
 
         // reset the previous graph results to make sure that they won't be reused
@@ -2078,6 +2092,10 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    if (obs_pending.active) {
+        synchronize();
+    }
+
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
@@ -2253,6 +2271,10 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
             case GGML_STATUS_FAILED:       return -3;
             case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
         }
+    }
+
+    if (obs_eval != nullptr && !res->t_observed.empty() && ubatch.n_tokens > 0) {
+        capture_observed(res, ubatch);
     }
 
     auto * t_logits  = res->get_logits();
@@ -2795,6 +2817,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
         bool extract_all_idxs = extract_layer_inputs(res, n_tokens_prev, ubatch.n_tokens);
 
+        if (obs_eval != nullptr && !res->t_observed.empty() && ubatch.n_tokens > 0) {
+            capture_observed(res, ubatch);
+        }
+
         // extract nextn embeddings before
         // only meaningful in LLAMA_POOLING_TYPE_NONE (per-token); other pooling modes are ignored.
         {
@@ -3304,6 +3330,10 @@ ggml_cgraph * llama_context::graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only, size_t * sizes) {
     LLAMA_LOG_DEBUG("%s: reserving a graph for ubatch with n_tokens = %4u, n_seqs = %2u, n_outputs = %4u\n", __func__, n_tokens, n_seqs, n_outputs);
     GGML_ASSERT(n_outputs >= 1);
+
+    if (obs_pending.active) {
+        synchronize();
+    }
 
     if (n_tokens % n_seqs != 0) {
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
@@ -5598,4 +5628,137 @@ bool llama_get_compute_shareable(const struct llama_context * ctx) {
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+void llama_context::set_tensor_observer(
+        llama_tensor_obs_ask_cb  ask,
+        llama_tensor_obs_eval_cb eval,
+        void                   * user_data) {
+    if (obs_pending.active) {
+        synchronize();
+    }
+
+    if (ask == nullptr || eval == nullptr) {
+        ask       = nullptr;
+        eval      = nullptr;
+        user_data = nullptr;
+    }
+
+    const bool was_active = (cparams.obs_ask != nullptr);
+    const bool is_active  = (ask != nullptr);
+
+    cparams.obs_ask       = ask;
+    cparams.obs_user_data = user_data;
+    obs_eval              = eval;
+
+    if (was_active || is_active) {
+        cparams.obs_gen++;
+        sched_need_reserve = true;
+    }
+}
+
+void llama_context::capture_observed(const llm_graph_result * res, const llama_ubatch & ubatch) {
+    obs_pending.res       = res;
+    obs_pending.n_tokens  = ubatch.n_tokens;
+    obs_pending.n_outputs = 0;
+
+    if (ubatch.data && ubatch.data->batch_idxs.size() == ubatch.n_tokens) {
+        obs_pending.batch_idxs.assign(ubatch.data->batch_idxs.begin(), ubatch.data->batch_idxs.end());
+    } else {
+        obs_pending.batch_idxs.clear();
+    }
+
+    if (ubatch.output != nullptr) {
+        obs_pending.output.assign(ubatch.output, ubatch.output + ubatch.n_tokens);
+        for (uint32_t t = 0; t < ubatch.n_tokens; ++t) {
+            if (ubatch.output[t] != 0) {
+                obs_pending.n_outputs++;
+            }
+        }
+    } else {
+        obs_pending.output.clear();
+        obs_pending.n_outputs = ubatch.n_tokens;
+    }
+
+    obs_pending.active = true;
+}
+
+void llama_context::flush_observed() {
+    if (!obs_pending.active || obs_pending.res == nullptr || obs_eval == nullptr) {
+        obs_pending.active = false;
+        obs_pending.res    = nullptr;
+        return;
+    }
+
+    const llm_graph_result * res = obs_pending.res;
+    obs_pending.active           = false;
+    obs_pending.res              = nullptr;
+
+    obs_read_buf_offsets.clear();
+    obs_read_tensors.clear();
+    obs_read_offsets.clear();
+    obs_read_sizes.clear();
+    obs_entries.clear();
+
+    size_t total_bytes = 0;
+
+    for (const auto & obs : res->t_observed) {
+        const ggml_tensor * t = obs.tensor;
+        if (t == nullptr || t->buffer == nullptr) {
+            continue;
+        }
+        const size_t nbytes = ggml_nbytes(t);
+        if (nbytes == 0) {
+            continue;
+        }
+        const size_t aligned = (nbytes + 7) & ~size_t(7);
+        if (aligned < nbytes || total_bytes > SIZE_MAX - aligned) {
+            LLAMA_LOG_ERROR("%s: observed tensor buffer size overflow\n", __func__);
+            return;
+        }
+
+        obs_read_buf_offsets.push_back(total_bytes);
+        obs_read_tensors.push_back(t);
+        obs_read_offsets.push_back(0);
+        obs_read_sizes.push_back(nbytes);
+        obs_entries.push_back({ obs.name.c_str(), obs.il, t, nullptr });
+        total_bytes += aligned;
+    }
+
+    if (!obs_entries.empty()) {
+        const size_t total_u64 = total_bytes / sizeof(uint64_t);
+        if (obs_read_buf.size() < total_u64) {
+            obs_read_buf.resize(total_u64);
+        }
+
+        uint8_t * buf_base = reinterpret_cast<uint8_t *>(obs_read_buf.data());
+        for (size_t i = 0; i < obs_entries.size(); ++i) {
+            obs_entries[i].data = buf_base + obs_read_buf_offsets[i];
+        }
+
+        ggml_backend_tensor_get_n(
+                obs_read_tensors.data(),
+                buf_base,
+                obs_read_offsets.data(),
+                obs_read_sizes.data(),
+                obs_read_buf_offsets.data(),
+                obs_read_tensors.size());
+    }
+
+    const llama_tensor_obs_ubatch ubatch_info = {
+        /*.n_tokens   =*/ obs_pending.n_tokens,
+        /*.n_outputs  =*/ obs_pending.n_outputs,
+        /*.batch_idxs =*/ obs_pending.batch_idxs.empty() ? nullptr : obs_pending.batch_idxs.data(),
+        /*.output     =*/ obs_pending.output.empty()     ? nullptr : obs_pending.output.data(),
+    };
+
+    obs_eval(&ubatch_info, obs_entries.empty() ? nullptr : obs_entries.data(), obs_entries.size(), cparams.obs_user_data);
+}
+
+void llama_set_tensor_observer(
+        struct llama_context     * ctx,
+        llama_tensor_obs_ask_cb    ask,
+        llama_tensor_obs_eval_cb   eval,
+        void                     * user_data) {
+    ctx->set_tensor_observer(ask, eval, user_data);
 }

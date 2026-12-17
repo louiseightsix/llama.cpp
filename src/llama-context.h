@@ -222,6 +222,11 @@ struct llama_context {
     // whether this context allows sched_shared_parent, as the parent or as the child
     bool sched_shareable() const;
 
+    void set_tensor_observer(
+            llama_tensor_obs_ask_cb  ask,
+            llama_tensor_obs_eval_cb eval,
+            void                   * user_data);
+
     //
     // training
     //
@@ -342,6 +347,9 @@ private:
     // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
     // that differs from the layer it belongs to (usually due to missing backend support)
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
+
+    void capture_observed(const llm_graph_result * res, const llama_ubatch & ubatch);
+    void flush_observed();
 
     // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
@@ -528,6 +536,26 @@ private:
 
     // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
+
+    // batched post-sync tensor observer
+    llama_tensor_obs_eval_cb obs_eval = nullptr;
+
+    struct obs_pending_state {
+        bool                     active    = false;
+        const llm_graph_result * res       = nullptr;
+        uint32_t                 n_tokens  = 0;
+        uint32_t                 n_outputs = 0;
+        std::vector<int32_t>     batch_idxs;
+        std::vector<int8_t>      output;
+    };
+    obs_pending_state obs_pending;
+
+    std::vector<uint64_t>               obs_read_buf;
+    std::vector<size_t>                 obs_read_buf_offsets;
+    std::vector<const ggml_tensor *>    obs_read_tensors;
+    std::vector<size_t>                 obs_read_offsets;
+    std::vector<size_t>                 obs_read_sizes;
+    std::vector<llama_tensor_obs_entry> obs_entries;
 
     // perf
     mutable int64_t t_start_us  = 0;
