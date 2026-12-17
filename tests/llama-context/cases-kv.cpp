@@ -7,9 +7,10 @@
 
 #include "common.h"
 
-#include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string
+#include "../../src/llama-ext.h" // llama_model_set_attn_rot, llama_arch_from_string, llama_set_tensor_observer
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -852,6 +853,145 @@ struct case_comp_padding : ctx_test {
     }
 };
 
+// - observe named intermediate tensors across a multi-ubatch decode
+// - verify contiguous readback, untouched logits, and clean observer teardown
+struct case_tensor_observer : ctx_test {
+    const char * name() const override { return "tensor_obs"; }
+
+    const char * description() const override {
+        return "post-sync tensor observer reads contiguous outputs without perturbing logits";
+    }
+
+    struct obs_state {
+        int32_t  n_expert       = 0;
+        uint32_t n_calls        = 0;
+        uint32_t n_tokens_seen  = 0;
+        size_t   n_generic      = 0;
+        size_t   n_moe_topk     = 0;
+        size_t   n_moe_weights  = 0;
+        bool     saw_moe_ask    = false;
+        bool     bad_layout     = false;
+        bool     bad_values     = false;
+    };
+
+    static bool ask_cb(const char * name, int32_t /*il*/, const ggml_tensor * /*tensor*/, void * user_data) {
+        auto * st = static_cast<obs_state *>(user_data);
+        if (std::strcmp(name, "ffn_moe_topk") == 0) {
+            st->saw_moe_ask = true;
+            return true;
+        }
+        return std::strcmp(name, "inp_embd") == 0
+            || std::strcmp(name, "l_out") == 0
+            || std::strcmp(name, "result_norm") == 0
+            || std::strcmp(name, "ffn_moe_weights_out") == 0;
+    }
+
+    static void eval_cb(
+            const llama_tensor_obs_ubatch * ubatch,
+            const llama_tensor_obs_entry  * entries,
+            size_t                          n_entries,
+            void                          * user_data) {
+        auto * st = static_cast<obs_state *>(user_data);
+        st->n_calls++;
+        st->n_tokens_seen += ubatch->n_tokens;
+
+        for (size_t i = 0; i < n_entries; ++i) {
+            const auto & e = entries[i];
+            if (!ggml_is_contiguous(e.tensor) || e.tensor->view_src != nullptr || e.data == nullptr) {
+                st->bad_layout = true;
+                continue;
+            }
+            if (std::strcmp(e.name, "inp_embd") == 0 || std::strcmp(e.name, "l_out") == 0 || std::strcmp(e.name, "result_norm") == 0) {
+                st->n_generic++;
+            } else if (std::strcmp(e.name, "ffn_moe_topk") == 0) {
+                st->n_moe_topk++;
+                if (e.tensor->type != GGML_TYPE_I32) {
+                    st->bad_layout = true;
+                } else {
+                    const auto * ids = static_cast<const int32_t *>(e.data);
+                    const int64_t n  = ggml_nelements(e.tensor);
+                    for (int64_t j = 0; j < n; ++j) {
+                        if (ids[j] < 0 || (st->n_expert > 0 && ids[j] >= st->n_expert)) {
+                            st->bad_values = true;
+                            break;
+                        }
+                    }
+                }
+            } else if (std::strcmp(e.name, "ffn_moe_weights_out") == 0) {
+                st->n_moe_weights++;
+                if (e.tensor->type != GGML_TYPE_F32) {
+                    st->bad_layout = true;
+                } else {
+                    const auto * w  = static_cast<const float *>(e.data);
+                    const int64_t n = ggml_nelements(e.tensor);
+                    for (int64_t j = 0; j < n; ++j) {
+                        if (!std::isfinite(w[j])) {
+                            st->bad_values = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    case_result run(model_run & mr) const override {
+        const bool single_pass = llama_model_is_diffusion(mr.model) || llama_model_has_encoder(mr.model);
+
+        ctx_opts opts;
+        opts.n_ctx     = 64;
+        opts.n_batch   = 16;
+        opts.n_ubatch  = single_pass ? 16 : 4;
+        opts.n_seq_max = 1;
+
+        const size_t n_tokens = std::min<size_t>(mr.tokens.size(), 10);
+        CTX_REQUIRE(n_tokens >= 5, "prompt too short for multi-ubatch observer test");
+
+        // reference logits without observer
+        std::vector<float> ref_logits;
+        {
+            auto ctx = mr.ctx(opts);
+            CTX_REQUIRE(ctx, "failed to create reference context");
+            CTX_REQUIRE(decode_seq(ctx.get(), mr.tokens, 0, (llama_pos) n_tokens, 0, true), "reference decode failed");
+            CTX_REQUIRE(get_current_logits(ctx.get(), ref_logits), "failed to get reference logits");
+        }
+
+        auto ctx = mr.ctx(opts);
+        CTX_REQUIRE(ctx, "failed to create observer context");
+
+        obs_state st;
+        st.n_expert = llama_model_n_expert(mr.model);
+        llama_set_tensor_observer(ctx.get(), ask_cb, eval_cb, &st);
+        CTX_REQUIRE(llama_sched_reserve(ctx.get()), "failed to reserve graph with observer");
+
+        CTX_REQUIRE(decode_seq(ctx.get(), mr.tokens, 0, (llama_pos) n_tokens, 0, true), "observer decode failed");
+        llama_synchronize(ctx.get());
+
+        std::vector<float> obs_logits;
+        CTX_REQUIRE(get_current_logits(ctx.get(), obs_logits), "failed to get observer logits");
+        CTX_REQUIRE(compare_logits(ref_logits.data(), obs_logits.data(), ref_logits.size()).nmse() < NMSE_THRESHOLD,
+                "tensor observer perturbed model logits");
+        CTX_REQUIRE(!st.bad_layout, "observed tensor was not contiguous or still a view");
+        CTX_REQUIRE(!st.bad_values, "observed MoE tensor contained out-of-range id or non-finite weight");
+        CTX_REQUIRE(st.n_calls >= (single_pass ? 1u : 2u), "expected ubatch observer callbacks");
+        CTX_REQUIRE(st.n_tokens_seen == n_tokens, "observed token count mismatch");
+        CTX_REQUIRE(st.n_generic > 0, "expected generic tensor observations");
+        if (st.saw_moe_ask) {
+            CTX_REQUIRE(st.n_moe_topk > 0 && st.n_moe_weights > 0, "expected MoE topk and weight observations");
+        }
+
+        // clearing observer stops further callbacks
+        const uint32_t calls_before = st.n_calls;
+        llama_set_tensor_observer(ctx.get(), nullptr, nullptr, nullptr);
+        CTX_REQUIRE(llama_sched_reserve(ctx.get()), "failed to reserve graph after clearing observer");
+        CTX_REQUIRE(decode_one(ctx.get(), mr.tokens[0], (llama_pos) n_tokens, 0), "post-clear decode failed");
+        llama_synchronize(ctx.get());
+        CTX_REQUIRE(st.n_calls == calls_before, "observer callback fired after clearing");
+
+        return case_result::pass();
+    }
+};
+
 std::vector<ctx_test_ptr> make_kv_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -869,6 +1009,7 @@ std::vector<ctx_test_ptr> make_kv_cases() {
     cases.push_back(std::make_unique<case_state_restore_fragmented>());
     cases.push_back(std::make_unique<case_noalloc>());
     cases.push_back(std::make_unique<case_comp_padding>());
+    cases.push_back(std::make_unique<case_tensor_observer>());
 
     return cases;
 }

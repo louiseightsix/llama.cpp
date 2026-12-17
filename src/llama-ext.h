@@ -231,3 +231,45 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+//
+// batched post-sync tensor observer
+//
+
+struct llama_tensor_obs_entry {
+    const char *        name;   // logical tensor name passed to cb() (e.g. "ffn_moe_topk")
+    int32_t             il;     // layer index, or -1 if non-layer
+    const ggml_tensor * tensor; // contiguous observed tensor
+    const void *        data;   // host copy of ggml_nbytes(tensor) bytes, valid during callback
+};
+
+struct llama_tensor_obs_ubatch {
+    uint32_t        n_tokens;   // ubatch.n_tokens
+    uint32_t        n_outputs;  // number of output tokens in ubatch
+    const int32_t * batch_idxs; // [n_tokens] indices into the input batch, or nullptr
+    const int8_t *  output;     // [n_tokens] non-zero for output tokens, or nullptr (all outputs)
+};
+
+// called during graph build for each named tensor; return true to observe it after sync
+typedef bool (*llama_tensor_obs_ask_cb)(
+        const char *        name,
+        int32_t             il,
+        const ggml_tensor * tensor,
+        void *              user_data);
+
+// called once per ubatch during llama_synchronize() after a batched host readback
+typedef void (*llama_tensor_obs_eval_cb)(
+        const llama_tensor_obs_ubatch * ubatch,
+        const llama_tensor_obs_entry  * entries,
+        size_t                          n_entries,
+        void *                          user_data);
+
+// register or clear (ask == nullptr || eval == nullptr) a post-sync tensor observer
+LLAMA_API void llama_set_tensor_observer(
+        struct llama_context     * ctx,
+        llama_tensor_obs_ask_cb    ask,
+        llama_tensor_obs_eval_cb   eval,
+        void                     * user_data);
+
+// re-reserve compute buffers if needed (e.g. after toggling an observer); returns false on allocation failure
+LLAMA_API bool llama_sched_reserve(struct llama_context * ctx);
