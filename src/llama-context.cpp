@@ -5762,3 +5762,13 @@ void llama_set_tensor_observer(
         void                     * user_data) {
     ctx->set_tensor_observer(ask, eval, user_data);
 }
+
+bool llama_sched_reserve(struct llama_context * ctx) {
+    try {
+        ctx->sched_reserve();
+        return true;
+    } catch (const std::exception & e) {
+        LLAMA_LOG_ERROR("%s: %s\n", __func__, e.what());
+        return false;
+    }
+}

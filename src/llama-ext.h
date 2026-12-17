@@ -270,3 +270,6 @@ LLAMA_API void llama_set_tensor_observer(
         llama_tensor_obs_ask_cb    ask,
         llama_tensor_obs_eval_cb   eval,
         void                     * user_data);
+
+// re-reserve compute buffers if needed (e.g. after toggling an observer); returns false on allocation failure
+LLAMA_API bool llama_sched_reserve(struct llama_context * ctx);

@@ -1053,19 +1053,26 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 
 struct server_moe_stats {
     struct layer_accum {
-        int32_t  layer_idx      = 0;
-        int32_t  n_experts      = 0;
-        int32_t  n_expert_used  = 0;
-        uint64_t prefill_tokens = 0;
-        uint64_t decode_tokens  = 0;
+        int32_t  layer_idx           = 0;
+        int32_t  n_experts           = 0;
+        int32_t  n_expert_used       = 0;
+        uint64_t prefill_tokens      = 0;
+        uint64_t decode_tokens       = 0;
+        uint64_t prefill_norm_tokens = 0;
+        uint64_t decode_norm_tokens  = 0;
         std::vector<uint64_t> prefill_counts;
         std::vector<double>   prefill_wsum;
+        std::vector<uint64_t> prefill_norm_counts;
+        std::vector<double>   prefill_nsum;
         std::vector<uint64_t> decode_counts;
         std::vector<double>   decode_wsum;
+        std::vector<uint64_t> decode_norm_counts;
+        std::vector<double>   decode_nsum;
     };
 
     std::mutex        mtx;
-    std::atomic<bool> recording { false };
+    std::atomic<bool> recording     { false };
+    std::atomic<bool> norms_enabled { false };
 
     bool        initialized     = false;
     std::string model_name;
@@ -1115,8 +1122,12 @@ struct server_moe_stats {
         L.n_expert_used = n_used;
         L.prefill_counts.assign((size_t) n_exp, 0);
         L.prefill_wsum.assign((size_t) n_exp, 0.0);
+        L.prefill_norm_counts.assign((size_t) n_exp, 0);
+        L.prefill_nsum.assign((size_t) n_exp, 0.0);
         L.decode_counts.assign((size_t) n_exp, 0);
         L.decode_wsum.assign((size_t) n_exp, 0.0);
+        L.decode_norm_counts.assign((size_t) n_exp, 0);
+        L.decode_nsum.assign((size_t) n_exp, 0.0);
 
         auto it = std::lower_bound(layers.begin(), layers.end(), il,
             [](const layer_accum & a, int32_t key) { return a.layer_idx < key; });
@@ -1166,25 +1177,57 @@ struct server_moe_stats {
         }
     }
 
-    void set_recording(llama_context * ctx, bool enable) {
-        if (enable) {
-            bool need_observer = false;
-            {
+    // apply action ("start" | "pause" | "reset" | "configure") and optional norms toggle (-1 unchanged, 0 off, 1 on)
+    // rolls back and re-reserves previous buffers if reserving the new graph fails on OOM
+    bool apply_control(llama_context * ctx, const std::string & action, int32_t norms_opt, std::string & err_out) {
+        const bool prev_rec   = recording.load(std::memory_order_relaxed);
+        const bool prev_norms = norms_enabled.load(std::memory_order_relaxed);
+        const bool next_rec   = (action == "start") ? true : (action == "pause") ? false : prev_rec;
+        const bool next_norms = (norms_opt >= 0) ? (norms_opt != 0) : prev_norms;
+
+        if (next_rec != prev_rec || next_norms != prev_norms) {
+            if (!next_rec) {
+                // flush any pending ubatch before clearing the recording flag
+                if (prev_rec && ctx != nullptr) {
+                    llama_set_tensor_observer(ctx, nullptr, nullptr, nullptr);
+                }
                 std::lock_guard<std::mutex> lock(mtx);
-                recording.store(true, std::memory_order_relaxed);
-                need_observer = n_experts > 0;
+                recording.store(false, std::memory_order_relaxed);
+                norms_enabled.store(next_norms, std::memory_order_relaxed);
+            } else {
+                bool need_observer = false;
+                {
+                    std::lock_guard<std::mutex> lock(mtx);
+                    recording.store(true, std::memory_order_relaxed);
+                    norms_enabled.store(next_norms, std::memory_order_relaxed);
+                    need_observer = n_experts > 0;
+                }
+                if (ctx != nullptr && need_observer) {
+                    llama_set_tensor_observer(ctx, ask_cb, eval_cb, this);
+                    if (!llama_sched_reserve(ctx)) {
+                        {
+                            std::lock_guard<std::mutex> lock(mtx);
+                            recording.store(prev_rec, std::memory_order_relaxed);
+                            norms_enabled.store(prev_norms, std::memory_order_relaxed);
+                        }
+                        if (prev_rec) {
+                            llama_set_tensor_observer(ctx, ask_cb, eval_cb, this);
+                        } else {
+                            llama_set_tensor_observer(ctx, nullptr, nullptr, nullptr);
+                        }
+                        llama_sched_reserve(ctx);
+                        err_out = "Failed to reserve compute buffers for MoE telemetry (insufficient memory)";
+                        return false;
+                    }
+                }
             }
-            if (ctx != nullptr && need_observer) {
-                llama_set_tensor_observer(ctx, ask_cb, eval_cb, this);
-            }
-        } else {
-            // flush any pending ubatch before clearing the recording flag
-            if (ctx != nullptr) {
-                llama_set_tensor_observer(ctx, nullptr, nullptr, nullptr);
-            }
-            std::lock_guard<std::mutex> lock(mtx);
-            recording.store(false, std::memory_order_relaxed);
         }
+
+        if (action == "reset") {
+            reset(ctx);
+        }
+
+        return true;
     }
 
     void reset(llama_context * ctx) {
@@ -1195,12 +1238,18 @@ struct server_moe_stats {
         prefill_tokens = 0;
         decode_tokens  = 0;
         for (auto & L : layers) {
-            L.prefill_tokens = 0;
-            L.decode_tokens  = 0;
-            std::fill(L.prefill_counts.begin(), L.prefill_counts.end(), 0);
-            std::fill(L.prefill_wsum.begin(),   L.prefill_wsum.end(),   0.0);
-            std::fill(L.decode_counts.begin(),  L.decode_counts.end(),  0);
-            std::fill(L.decode_wsum.begin(),    L.decode_wsum.end(),    0.0);
+            L.prefill_tokens      = 0;
+            L.decode_tokens       = 0;
+            L.prefill_norm_tokens = 0;
+            L.decode_norm_tokens  = 0;
+            std::fill(L.prefill_counts.begin(),      L.prefill_counts.end(),      0);
+            std::fill(L.prefill_wsum.begin(),        L.prefill_wsum.end(),        0.0);
+            std::fill(L.prefill_norm_counts.begin(), L.prefill_norm_counts.end(), 0);
+            std::fill(L.prefill_nsum.begin(),        L.prefill_nsum.end(),        0.0);
+            std::fill(L.decode_counts.begin(),       L.decode_counts.end(),       0);
+            std::fill(L.decode_wsum.begin(),         L.decode_wsum.end(),         0.0);
+            std::fill(L.decode_norm_counts.begin(),  L.decode_norm_counts.end(),  0);
+            std::fill(L.decode_nsum.begin(),         L.decode_nsum.end(),         0.0);
         }
     }
 
@@ -1211,6 +1260,11 @@ struct server_moe_stats {
         }
         const bool is_topk = std::strcmp(name, "ffn_moe_topk") == 0;
         const bool is_w    = std::strcmp(name, "ffn_moe_weights_out") == 0;
+        const bool is_norm = std::strcmp(name, "ffn_moe_norm_sq") == 0 ||
+                             std::strcmp(name, "ffn_moe_weighted_norm_sq") == 0;
+        if (is_norm) {
+            return self->norms_enabled.load(std::memory_order_relaxed);
+        }
         if (!is_topk && !is_w) {
             return false;
         }
@@ -1261,10 +1315,12 @@ struct server_moe_stats {
             }
         }
 
-        // keep only the first topk/weights pair per layer (skips secondary MoE calls such as grovemoe adjugate experts)
+        // keep only the first topk/weights/norm tuple per layer (skips secondary MoE calls such as grovemoe adjugate experts)
         struct layer_pair {
-            const llama_tensor_obs_entry * ids = nullptr;
-            const llama_tensor_obs_entry * w   = nullptr;
+            const llama_tensor_obs_entry * ids               = nullptr;
+            const llama_tensor_obs_entry * w                 = nullptr;
+            const llama_tensor_obs_entry * norm_sq           = nullptr;
+            bool                           norm_pre_weighted = false;
         };
         std::vector<layer_pair> pairs((size_t) std::max(0, self->n_layers));
         for (size_t i = 0; i < n_entries; ++i) {
@@ -1280,6 +1336,16 @@ struct server_moe_stats {
             } else if (std::strcmp(e.name, "ffn_moe_weights_out") == 0) {
                 if (p.w == nullptr) {
                     p.w = &e;
+                }
+            } else if (std::strcmp(e.name, "ffn_moe_norm_sq") == 0) {
+                if (p.norm_sq == nullptr) {
+                    p.norm_sq           = &e;
+                    p.norm_pre_weighted = false;
+                }
+            } else if (std::strcmp(e.name, "ffn_moe_weighted_norm_sq") == 0) {
+                if (p.norm_sq == nullptr) {
+                    p.norm_sq           = &e;
+                    p.norm_pre_weighted = true;
                 }
             }
         }
@@ -1310,6 +1376,14 @@ struct server_moe_stats {
                 continue;
             }
 
+            const float * norm_sq_data = nullptr;
+            if (p.norm_sq != nullptr) {
+                const ggml_tensor * t_nsq = p.norm_sq->tensor;
+                if (t_nsq->type == GGML_TYPE_F32 && ggml_is_contiguous(t_nsq) && ggml_nelements(t_nsq) == k * layer_n_tokens) {
+                    norm_sq_data = static_cast<const float *>(p.norm_sq->data);
+                }
+            }
+
             layer_accum & L = self->ensure_layer_locked(il, self->n_experts, (int32_t) k);
             const int32_t   n_exp    = L.n_experts;
             const int32_t * ids_data = static_cast<const int32_t *>(p.ids->data);
@@ -1327,12 +1401,20 @@ struct server_moe_stats {
                 const bool is_p = is_prompt_at(u);
                 if (is_p) {
                     L.prefill_tokens += 1;
+                    if (norm_sq_data != nullptr) {
+                        L.prefill_norm_tokens += 1;
+                    }
                 } else {
                     L.decode_tokens += 1;
+                    if (norm_sq_data != nullptr) {
+                        L.decode_norm_tokens += 1;
+                    }
                 }
 
-                auto & counts = is_p ? L.prefill_counts : L.decode_counts;
-                auto & wsum   = is_p ? L.prefill_wsum   : L.decode_wsum;
+                auto & counts  = is_p ? L.prefill_counts      : L.decode_counts;
+                auto & wsum    = is_p ? L.prefill_wsum        : L.decode_wsum;
+                auto & ncounts = is_p ? L.prefill_norm_counts : L.decode_norm_counts;
+                auto & nsum    = is_p ? L.prefill_nsum        : L.decode_nsum;
 
                 for (int64_t j = 0; j < k; ++j) {
                     const int32_t eid = ids_data[t * k + j];
@@ -1343,6 +1425,19 @@ struct server_moe_stats {
                     const float w = w_data[t * k + j];
                     if (std::isfinite(w)) {
                         wsum[(size_t) eid] += (double) w;
+                    }
+                    if (norm_sq_data != nullptr) {
+                        const float nsq = norm_sq_data[t * k + j];
+                        if (std::isfinite(nsq) && nsq >= 0.0f) {
+                            const double norm = std::sqrt((double) nsq);
+                            const double wnorm = p.norm_pre_weighted
+                                ? norm
+                                : (std::isfinite(w) ? std::abs((double) w) * norm : -1.0);
+                            if (wnorm >= 0.0 && std::isfinite(wnorm)) {
+                                ncounts[(size_t) eid] += 1;
+                                nsum[(size_t) eid]    += wnorm;
+                            }
+                        }
                     }
                 }
             }
@@ -1355,6 +1450,7 @@ struct server_moe_stats {
             return {
                 { "schema_version", "1.0" },
                 { "recording",      false },
+                { "norms_enabled",  false },
                 { "is_moe",         false },
                 { "model",          json::object() },
                 { "tokens",         { { "prefill", 0 }, { "decode", 0 } } },
@@ -1369,14 +1465,20 @@ struct server_moe_stats {
                 { "n_experts",     L.n_experts },
                 { "n_expert_used", L.n_expert_used },
                 { "prefill", {
-                    { "tokens",     L.prefill_tokens },
-                    { "counts",     L.prefill_counts },
-                    { "weight_sum", L.prefill_wsum   },
+                    { "tokens",            L.prefill_tokens      },
+                    { "counts",            L.prefill_counts      },
+                    { "weight_sum",        L.prefill_wsum        },
+                    { "norm_tokens",       L.prefill_norm_tokens },
+                    { "norm_counts",       L.prefill_norm_counts },
+                    { "weighted_norm_sum", L.prefill_nsum        },
                 } },
                 { "decode", {
-                    { "tokens",     L.decode_tokens },
-                    { "counts",     L.decode_counts },
-                    { "weight_sum", L.decode_wsum   },
+                    { "tokens",            L.decode_tokens      },
+                    { "counts",            L.decode_counts      },
+                    { "weight_sum",        L.decode_wsum        },
+                    { "norm_tokens",       L.decode_norm_tokens },
+                    { "norm_counts",       L.decode_norm_counts },
+                    { "weighted_norm_sum", L.decode_nsum        },
                 } },
             });
         }
@@ -1384,6 +1486,7 @@ struct server_moe_stats {
         return {
             { "schema_version", "1.0" },
             { "recording",      recording.load(std::memory_order_relaxed) },
+            { "norms_enabled",  norms_enabled.load(std::memory_order_relaxed) },
             { "is_moe",         n_experts > 0 },
             { "model", {
                 { "name",            model_name },
@@ -1406,10 +1509,11 @@ struct server_moe_stats {
     json control_json(const std::string & action) {
         std::lock_guard<std::mutex> lock(mtx);
         return {
-            { "ok",        true },
-            { "action",    action },
-            { "recording", recording.load(std::memory_order_relaxed) },
-            { "is_moe",    n_experts > 0 },
+            { "ok",            true },
+            { "action",        action },
+            { "recording",     recording.load(std::memory_order_relaxed) },
+            { "norms_enabled", norms_enabled.load(std::memory_order_relaxed) },
+            { "is_moe",        n_experts > 0 },
             { "tokens", {
                 { "prefill", prefill_tokens },
                 { "decode",  decode_tokens  },
@@ -3646,14 +3750,16 @@ private:
                 } break;
             case SERVER_TASK_TYPE_EXPERT_STATS_CONTROL:
                 {
-                    if (task.expert_stats_action == "start") {
-                        moe_stats.set_recording(ctx_tgt, true);
-                    } else if (task.expert_stats_action == "pause") {
-                        moe_stats.set_recording(ctx_tgt, false);
-                    } else if (task.expert_stats_action == "reset") {
-                        moe_stats.reset(ctx_tgt);
-                    } else {
-                        send_error(task, "Invalid action: expected 'start', 'pause', or 'reset'", ERROR_TYPE_INVALID_REQUEST);
+                    if (task.expert_stats_action != "start" &&
+                        task.expert_stats_action != "pause" &&
+                        task.expert_stats_action != "reset" &&
+                        task.expert_stats_action != "configure") {
+                        send_error(task, "Invalid action: expected 'start', 'pause', 'reset', or 'configure'", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    std::string err;
+                    if (!moe_stats.apply_control(ctx_tgt, task.expert_stats_action, task.expert_stats_norms, err)) {
+                        send_error(task, err, ERROR_TYPE_UNAVAILABLE);
                         break;
                     }
                     auto res = std::make_unique<server_task_result_expert_stats>();
@@ -6374,13 +6480,35 @@ void server_routes::init_routes() {
         }
 
         json body = json::parse(req.body);
-        if (!body.is_object() || !body.contains("action") || !body["action"].is_string()) {
-            res->error(format_error_response("Missing required string field 'action' ('start' | 'pause' | 'reset')", ERROR_TYPE_INVALID_REQUEST));
+        if (!body.is_object()) {
+            res->error(format_error_response("Request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
-        const std::string action = body["action"].get<std::string>();
-        if (action != "start" && action != "pause" && action != "reset") {
-            res->error(format_error_response("Invalid action: expected 'start', 'pause', or 'reset'", ERROR_TYPE_INVALID_REQUEST));
+
+        int32_t norms_opt = -1;
+        if (body.contains("norms")) {
+            if (!body["norms"].is_boolean()) {
+                res->error(format_error_response("Field 'norms' must be a boolean", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            norms_opt = body["norms"].get<bool>() ? 1 : 0;
+        }
+
+        std::string action;
+        if (body.contains("action")) {
+            if (!body["action"].is_string()) {
+                res->error(format_error_response("Field 'action' must be a string ('start' | 'pause' | 'reset' | 'configure')", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            action = body["action"].get<std::string>();
+            if (action != "start" && action != "pause" && action != "reset" && action != "configure") {
+                res->error(format_error_response("Invalid action: expected 'start', 'pause', 'reset', or 'configure'", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+        } else if (norms_opt >= 0) {
+            action = "configure";
+        } else {
+            res->error(format_error_response("Missing required string field 'action' ('start' | 'pause' | 'reset' | 'configure')", ERROR_TYPE_INVALID_REQUEST));
             return res;
         }
 
@@ -6388,6 +6516,7 @@ void server_routes::init_routes() {
             server_task task(SERVER_TASK_TYPE_EXPERT_STATS_CONTROL);
             task.id = res->rd.get_new_id();
             task.expert_stats_action = action;
+            task.expert_stats_norms  = norms_opt;
             res->rd.post_task(std::move(task), true);
         }
 
