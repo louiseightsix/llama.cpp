@@ -26,11 +26,15 @@
 #include "base64.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cinttypes>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <memory>
+#include <mutex>
 #include <filesystem>
 #include <random>
 #include <utility>
@@ -1044,6 +1048,377 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 }
 
 //
+// server_moe_stats
+//
+
+struct server_moe_stats {
+    struct layer_accum {
+        int32_t  layer_idx      = 0;
+        int32_t  n_experts      = 0;
+        int32_t  n_expert_used  = 0;
+        uint64_t prefill_tokens = 0;
+        uint64_t decode_tokens  = 0;
+        std::vector<uint64_t> prefill_counts;
+        std::vector<double>   prefill_wsum;
+        std::vector<uint64_t> decode_counts;
+        std::vector<double>   decode_wsum;
+    };
+
+    std::mutex        mtx;
+    std::atomic<bool> recording { false };
+
+    bool        initialized     = false;
+    std::string model_name;
+    std::string arch;
+    int32_t     n_layers        = 0;
+    int32_t     n_experts       = 0;
+    int32_t     n_expert_used   = 0;
+    int32_t     n_expert_groups = 0;
+    int32_t     n_group_used    = 0;
+
+    uint64_t prefill_tokens = 0;
+    uint64_t decode_tokens  = 0;
+
+    // kept sorted by layer_idx; layer_map maps layer_idx -> index in layers
+    std::vector<layer_accum> layers;
+    std::vector<int32_t>     layer_map;
+
+    // main-thread-only per-batch phase flags (1 = prompt, 0 = decode), indexed by batch.view token index
+    std::vector<uint8_t> cur_is_prompt;
+
+    static int32_t read_meta_int(const llama_model * model, const std::string & key) {
+        if (key.empty()) {
+            return 0;
+        }
+        char buf[64] = {};
+        if (llama_model_meta_val_str(model, key.c_str(), buf, sizeof(buf)) <= 0) {
+            return 0;
+        }
+        char * end = nullptr;
+        const long val = std::strtol(buf, &end, 10);
+        return (end != buf && val > 0) ? (int32_t) val : 0;
+    }
+
+    bool is_recording() const {
+        return recording.load(std::memory_order_relaxed);
+    }
+
+    // caller holds mtx; assumes 0 <= il < (int32_t) layer_map.size()
+    layer_accum & ensure_layer_locked(int32_t il, int32_t n_exp, int32_t n_used) {
+        const int32_t idx = layer_map[(size_t) il];
+        if (idx >= 0) {
+            return layers[(size_t) idx];
+        }
+        layer_accum L;
+        L.layer_idx     = il;
+        L.n_experts     = n_exp;
+        L.n_expert_used = n_used;
+        L.prefill_counts.assign((size_t) n_exp, 0);
+        L.prefill_wsum.assign((size_t) n_exp, 0.0);
+        L.decode_counts.assign((size_t) n_exp, 0);
+        L.decode_wsum.assign((size_t) n_exp, 0.0);
+
+        auto it = std::lower_bound(layers.begin(), layers.end(), il,
+            [](const layer_accum & a, int32_t key) { return a.layer_idx < key; });
+        const int32_t pos = (int32_t) (it - layers.begin());
+        layers.insert(it, std::move(L));
+        for (size_t i = (size_t) pos; i < layers.size(); ++i) {
+            layer_map[(size_t) layers[i].layer_idx] = (int32_t) i;
+        }
+        if (n_expert_used == 0 && n_used > 0) {
+            n_expert_used = n_used;
+        }
+        return layers[(size_t) pos];
+    }
+
+    void on_model_loaded(const llama_model * model, llama_context * ctx, const std::string & name, bool default_record) {
+        bool should_attach = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            model_name = name;
+            char arch_buf[128] = {};
+            arch = (llama_model_meta_val_str(model, "general.architecture", arch_buf, sizeof(arch_buf)) > 0) ? arch_buf : "";
+            const llm_arch arch_id = llama_arch_from_string(arch);
+
+            n_layers        = llama_model_n_layer(model);
+            n_experts       = llama_model_n_expert(model);
+            n_expert_used   = read_meta_int(model, llama_arch_kv_name(arch_id, LLM_KV_EXPERT_USED_COUNT));
+            n_expert_groups = read_meta_int(model, llama_arch_kv_name(arch_id, LLM_KV_EXPERT_GROUP_COUNT));
+            n_group_used    = read_meta_int(model, llama_arch_kv_name(arch_id, LLM_KV_EXPERT_GROUP_USED_COUNT));
+
+            if (!initialized) {
+                initialized = true;
+                recording.store(default_record, std::memory_order_relaxed);
+                layer_map.assign((size_t) std::max(0, n_layers), -1);
+            } else if ((int32_t) layer_map.size() < n_layers) {
+                layer_map.resize((size_t) n_layers, -1);
+            }
+            should_attach = recording.load(std::memory_order_relaxed) && n_experts > 0;
+        }
+        if (ctx != nullptr && should_attach) {
+            llama_set_tensor_observer(ctx, ask_cb, eval_cb, this);
+        }
+    }
+
+    void detach(llama_context * ctx) {
+        if (ctx != nullptr) {
+            llama_set_tensor_observer(ctx, nullptr, nullptr, nullptr);
+        }
+    }
+
+    void set_recording(llama_context * ctx, bool enable) {
+        if (enable) {
+            bool need_observer = false;
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                recording.store(true, std::memory_order_relaxed);
+                need_observer = n_experts > 0;
+            }
+            if (ctx != nullptr && need_observer) {
+                llama_set_tensor_observer(ctx, ask_cb, eval_cb, this);
+            }
+        } else {
+            // flush any pending ubatch before clearing the recording flag
+            if (ctx != nullptr) {
+                llama_set_tensor_observer(ctx, nullptr, nullptr, nullptr);
+            }
+            std::lock_guard<std::mutex> lock(mtx);
+            recording.store(false, std::memory_order_relaxed);
+        }
+    }
+
+    void reset(llama_context * ctx) {
+        if (ctx != nullptr && is_recording()) {
+            llama_synchronize(ctx);
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        prefill_tokens = 0;
+        decode_tokens  = 0;
+        for (auto & L : layers) {
+            L.prefill_tokens = 0;
+            L.decode_tokens  = 0;
+            std::fill(L.prefill_counts.begin(), L.prefill_counts.end(), 0);
+            std::fill(L.prefill_wsum.begin(),   L.prefill_wsum.end(),   0.0);
+            std::fill(L.decode_counts.begin(),  L.decode_counts.end(),  0);
+            std::fill(L.decode_wsum.begin(),    L.decode_wsum.end(),    0.0);
+        }
+    }
+
+    static bool ask_cb(const char * name, int32_t il, const ggml_tensor * tensor, void * user_data) {
+        auto * self = static_cast<server_moe_stats *>(user_data);
+        if (il < 0 || il >= self->n_layers) {
+            return false;
+        }
+        const bool is_topk = std::strcmp(name, "ffn_moe_topk") == 0;
+        const bool is_w    = std::strcmp(name, "ffn_moe_weights_out") == 0;
+        if (!is_topk && !is_w) {
+            return false;
+        }
+        if (is_topk && self->n_experts > 0 && tensor != nullptr && tensor->ne[0] > 0) {
+            std::lock_guard<std::mutex> lock(self->mtx);
+            if (il < (int32_t) self->layer_map.size() && self->layer_map[(size_t) il] < 0) {
+                self->ensure_layer_locked(il, self->n_experts, (int32_t) tensor->ne[0]);
+            }
+        }
+        return true;
+    }
+
+    static void eval_cb(const llama_tensor_obs_ubatch * ubatch, const llama_tensor_obs_entry * entries, size_t n_entries, void * user_data) {
+        auto * self = static_cast<server_moe_stats *>(user_data);
+        if (ubatch == nullptr || ubatch->n_tokens == 0) {
+            return;
+        }
+
+        const uint32_t n_tok = ubatch->n_tokens;
+        const bool fallback_prompt = n_tok > 1;
+        auto is_prompt_at = [&](uint32_t u) -> bool {
+            if (ubatch->batch_idxs != nullptr && !self->cur_is_prompt.empty()) {
+                const int32_t bidx = ubatch->batch_idxs[u];
+                if (bidx >= 0 && (size_t) bidx < self->cur_is_prompt.size()) {
+                    return self->cur_is_prompt[(size_t) bidx] != 0;
+                }
+            }
+            return fallback_prompt;
+        };
+
+        uint64_t u_prefill = 0;
+        uint64_t u_decode  = 0;
+        for (uint32_t u = 0; u < n_tok; ++u) {
+            if (is_prompt_at(u)) {
+                ++u_prefill;
+            } else {
+                ++u_decode;
+            }
+        }
+
+        std::vector<uint32_t> out_ubatch_idxs;
+        if (ubatch->output != nullptr && ubatch->n_outputs > 0 && ubatch->n_outputs < n_tok) {
+            out_ubatch_idxs.reserve(ubatch->n_outputs);
+            for (uint32_t u = 0; u < n_tok; ++u) {
+                if (ubatch->output[u] != 0) {
+                    out_ubatch_idxs.push_back(u);
+                }
+            }
+        }
+
+        // keep only the first topk/weights pair per layer (skips secondary MoE calls such as grovemoe adjugate experts)
+        struct layer_pair {
+            const llama_tensor_obs_entry * ids = nullptr;
+            const llama_tensor_obs_entry * w   = nullptr;
+        };
+        std::vector<layer_pair> pairs((size_t) std::max(0, self->n_layers));
+        for (size_t i = 0; i < n_entries; ++i) {
+            const auto & e = entries[i];
+            if (e.il < 0 || e.il >= self->n_layers || e.tensor == nullptr || e.data == nullptr) {
+                continue;
+            }
+            auto & p = pairs[(size_t) e.il];
+            if (std::strcmp(e.name, "ffn_moe_topk") == 0) {
+                if (p.ids == nullptr) {
+                    p.ids = &e;
+                }
+            } else if (std::strcmp(e.name, "ffn_moe_weights_out") == 0) {
+                if (p.w == nullptr) {
+                    p.w = &e;
+                }
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(self->mtx);
+        self->prefill_tokens += u_prefill;
+        self->decode_tokens  += u_decode;
+
+        for (int32_t il = 0; il < self->n_layers; ++il) {
+            const auto & p = pairs[(size_t) il];
+            if (p.ids == nullptr || p.w == nullptr) {
+                continue;
+            }
+            const ggml_tensor * t_ids = p.ids->tensor;
+            const ggml_tensor * t_w   = p.w->tensor;
+            if (t_ids->type != GGML_TYPE_I32 || t_w->type != GGML_TYPE_F32) {
+                continue;
+            }
+            if (!ggml_is_contiguous(t_ids) || !ggml_is_contiguous(t_w)) {
+                continue;
+            }
+            const int64_t k              = t_ids->ne[0];
+            const int64_t layer_n_tokens = t_ids->ne[1];
+            if (k <= 0 || layer_n_tokens <= 0 || ggml_nelements(t_w) != k * layer_n_tokens) {
+                continue;
+            }
+            if (self->n_experts <= 0 || il >= (int32_t) self->layer_map.size()) {
+                continue;
+            }
+
+            layer_accum & L = self->ensure_layer_locked(il, self->n_experts, (int32_t) k);
+            const int32_t   n_exp    = L.n_experts;
+            const int32_t * ids_data = static_cast<const int32_t *>(p.ids->data);
+            const float   * w_data   = static_cast<const float *>(p.w->data);
+
+            const bool use_out_map = !out_ubatch_idxs.empty() && (size_t) layer_n_tokens == out_ubatch_idxs.size();
+
+            for (int64_t t = 0; t < layer_n_tokens; ++t) {
+                uint32_t u = (uint32_t) t;
+                if (use_out_map) {
+                    u = out_ubatch_idxs[(size_t) t];
+                } else if (u >= n_tok) {
+                    u = n_tok - 1;
+                }
+                const bool is_p = is_prompt_at(u);
+                if (is_p) {
+                    L.prefill_tokens += 1;
+                } else {
+                    L.decode_tokens += 1;
+                }
+
+                auto & counts = is_p ? L.prefill_counts : L.decode_counts;
+                auto & wsum   = is_p ? L.prefill_wsum   : L.decode_wsum;
+
+                for (int64_t j = 0; j < k; ++j) {
+                    const int32_t eid = ids_data[t * k + j];
+                    if (eid < 0 || eid >= n_exp) {
+                        continue;
+                    }
+                    counts[(size_t) eid] += 1;
+                    const float w = w_data[t * k + j];
+                    if (std::isfinite(w)) {
+                        wsum[(size_t) eid] += (double) w;
+                    }
+                }
+            }
+        }
+    }
+
+    json to_json(bool model_loaded) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!model_loaded && !initialized) {
+            return {
+                { "schema_version", "1.0" },
+                { "recording",      false },
+                { "is_moe",         false },
+                { "model",          json::object() },
+                { "tokens",         { { "prefill", 0 }, { "decode", 0 } } },
+                { "layers",         json::array() },
+            };
+        }
+
+        json layers_json = json::array();
+        for (const auto & L : layers) {
+            layers_json.push_back({
+                { "layer_idx",     L.layer_idx },
+                { "n_experts",     L.n_experts },
+                { "n_expert_used", L.n_expert_used },
+                { "prefill", {
+                    { "tokens",     L.prefill_tokens },
+                    { "counts",     L.prefill_counts },
+                    { "weight_sum", L.prefill_wsum   },
+                } },
+                { "decode", {
+                    { "tokens",     L.decode_tokens },
+                    { "counts",     L.decode_counts },
+                    { "weight_sum", L.decode_wsum   },
+                } },
+            });
+        }
+
+        return {
+            { "schema_version", "1.0" },
+            { "recording",      recording.load(std::memory_order_relaxed) },
+            { "is_moe",         n_experts > 0 },
+            { "model", {
+                { "name",            model_name },
+                { "architecture",    arch },
+                { "n_layers",        n_layers },
+                { "n_moe_layers",    (int32_t) layers.size() },
+                { "n_experts",       n_experts },
+                { "n_expert_used",   n_expert_used },
+                { "n_expert_groups", n_expert_groups },
+                { "n_group_used",    n_group_used },
+            } },
+            { "tokens", {
+                { "prefill", prefill_tokens },
+                { "decode",  decode_tokens  },
+            } },
+            { "layers", std::move(layers_json) },
+        };
+    }
+
+    json control_json(const std::string & action) {
+        std::lock_guard<std::mutex> lock(mtx);
+        return {
+            { "ok",        true },
+            { "action",    action },
+            { "recording", recording.load(std::memory_order_relaxed) },
+            { "is_moe",    n_experts > 0 },
+            { "tokens", {
+                { "prefill", prefill_tokens },
+                { "decode",  decode_tokens  },
+            } },
+        };
+    }
+};
+
+//
 // server_context_impl (private implementation)
 //
 
@@ -1106,6 +1481,10 @@ public:
         metrics.reset_bucket();
     }
 
+    json get_expert_stats_json() {
+        return moe_stats.to_json(ctx_tgt != nullptr && model_tgt != nullptr);
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -1153,6 +1532,7 @@ private:
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
     server_metrics metrics;
+    server_moe_stats moe_stats;
 
     // queued prompt stats - llama_decode() is async, so the timing is only valid after a sync
     // note: kept out of server_metrics, which is copied as-is into the task result
@@ -1189,6 +1569,8 @@ private:
 
     void destroy() {
         flush_prompt_cache();
+
+        moe_stats.detach(ctx_tgt);
 
         spec.reset();
         spec_init.reset();
@@ -1705,6 +2087,9 @@ private:
 
         model_aliases = params_base.model_alias;
         model_tags    = params_base.model_tags;
+
+        // attach after warmup and common_context_can_seq_rm() probes so synthetic load probes are not counted
+        moe_stats.on_model_loaded(model_tgt, ctx_tgt, params_base.model.get_name(), params_base.expert_stats_record);
 
         // propagate new defaults back to caller
         params = params_base;
@@ -3064,7 +3449,7 @@ private:
     // returns false to decline the task, it is offered again after the decode is done
     bool process_single_task(server_task && task, bool is_yielding) {
         // while yielding, an encode / decode is running and only reading the server state is safe
-        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
+        if (is_yielding && task.type != SERVER_TASK_TYPE_METRICS && task.type != SERVER_TASK_TYPE_EXPERT_STATS && task.type != SERVER_TASK_TYPE_SLOT_GET) {
             SRV_DBG("decoding, decline task, id_task = %d\n", task.id);
             return false;
         }
@@ -3250,6 +3635,30 @@ private:
                     if (task.metrics_reset_bucket) {
                         metrics.reset_bucket();
                     }
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_EXPERT_STATS:
+                {
+                    auto res = std::make_unique<server_task_result_expert_stats>();
+                    res->id   = task.id;
+                    res->data = get_expert_stats_json();
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_EXPERT_STATS_CONTROL:
+                {
+                    if (task.expert_stats_action == "start") {
+                        moe_stats.set_recording(ctx_tgt, true);
+                    } else if (task.expert_stats_action == "pause") {
+                        moe_stats.set_recording(ctx_tgt, false);
+                    } else if (task.expert_stats_action == "reset") {
+                        moe_stats.reset(ctx_tgt);
+                    } else {
+                        send_error(task, "Invalid action: expected 'start', 'pause', or 'reset'", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    auto res = std::make_unique<server_task_result_expert_stats>();
+                    res->id   = task.id;
+                    res->data = moe_stats.control_json(task.expert_stats_action);
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_SLOT_GET:
@@ -4748,9 +5157,23 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        struct moe_phase_guard {
+            server_moe_stats & stats;
+            ~moe_phase_guard() {
+                stats.cur_is_prompt.clear();
+            }
+        } phase_guard { moe_stats };
+
+        if (moe_stats.is_recording()) {
+            const int32_t n_tok = batch.view.size();
+            moe_stats.cur_is_prompt.resize((size_t) n_tok, 0);
+            for (int32_t i = 0; i < n_tok; ++i) {
+                moe_stats.cur_is_prompt[(size_t) i] = batch.tokens[off + i].is_prompt ? 1 : 0;
+            }
+        }
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0 && has_output) {
+            if (ret == 0 && (has_output || moe_stats.is_recording())) {
                 llama_synchronize(ctx_tgt);
             }
         });
@@ -5772,6 +6195,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "endpoint_slots",              params.endpoint_slots },
         { "endpoint_props",              params.endpoint_props },
         { "endpoint_metrics",            params.endpoint_metrics },
+        { "endpoint_expert_stats",       params.endpoint_expert_stats },
         { "ui",                          params.ui },
         { "ui_settings",                 meta.json_ui_settings },
         { "chat_template",               tmpl_default },
@@ -5897,6 +6321,88 @@ void server_routes::init_routes() {
             res->data = res_task->to_metrics();
         }
 
+        return res;
+    };
+
+    this->get_experts = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        if (!params.endpoint_expert_stats) {
+            res->error(format_error_response("This server does not support expert stats endpoint. Start it with `--expert-stats`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+
+        auto use_cached_experts = [&]() {
+            std::unique_lock<std::mutex> lock(mutex_cache);
+            res->ok(cached_experts.is_null() ? json::object() : cached_experts);
+        };
+
+        if (queue_tasks.is_sleeping()) {
+            use_cached_experts();
+        } else {
+            {
+                server_task task(SERVER_TASK_TYPE_EXPERT_STATS);
+                task.id = res->rd.get_new_id();
+                res->rd.post_task(std::move(task), true); // high-priority task
+            }
+
+            auto result = res->rd.next([&]{
+                return req.should_stop() || queue_tasks.is_sleeping();
+            });
+            if (!result) {
+                if (!req.should_stop()) {
+                    use_cached_experts();
+                }
+                return res;
+            }
+
+            if (result->is_error()) {
+                res->error(result->to_json());
+                return res;
+            }
+
+            res->ok(result->to_json());
+        }
+
+        return res;
+    };
+
+    this->post_experts_control = [this](const server_http_req & req) {
+        auto res = create_response();
+        if (!params.endpoint_expert_stats) {
+            res->error(format_error_response("This server does not support expert stats endpoint. Start it with `--expert-stats`", ERROR_TYPE_NOT_SUPPORTED));
+            return res;
+        }
+
+        json body = json::parse(req.body);
+        if (!body.is_object() || !body.contains("action") || !body["action"].is_string()) {
+            res->error(format_error_response("Missing required string field 'action' ('start' | 'pause' | 'reset')", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string action = body["action"].get<std::string>();
+        if (action != "start" && action != "pause" && action != "reset") {
+            res->error(format_error_response("Invalid action: expected 'start', 'pause', or 'reset'", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        {
+            server_task task(SERVER_TASK_TYPE_EXPERT_STATS_CONTROL);
+            task.id = res->rd.get_new_id();
+            task.expert_stats_action = action;
+            res->rd.post_task(std::move(task), true);
+        }
+
+        auto result = res->rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        res->ok(result->to_json());
         return res;
     };
 
@@ -7391,6 +7897,7 @@ void server_routes::update_cached_responses(bool is_sleeping) {
         cached_models  = get_res_models(*meta);
         cached_props   = get_res_props(*meta, params, true);
         cached_metrics = ctx_server.get_metrics();
+        cached_experts = ctx_server.get_expert_stats_json();
 
         should_reset_buckets = false;
 
